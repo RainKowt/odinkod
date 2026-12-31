@@ -2,7 +2,7 @@ import { readFile, rename, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { fetchAdmitadCoupons } from './admitad-sync.mjs';
+import { allowsRegion, isCurrentPromo, mergeCoupons, promoDates, promoRegions, refreshAdmitad } from './admitad-sync.mjs';
 
 const ROOT = new URL('.', import.meta.url);
 
@@ -18,18 +18,19 @@ function loadEnv(text) {
 export function normalizePartnerFeed(payload, sourceName = 'Партнёр', now = new Date()) {
   const items = Array.isArray(payload) ? payload : payload.results || payload.promos || [];
   return items.filter(item => {
-    const expires = item.validUntil || item.date_end;
-    return item.code && (item.status === undefined || item.status === 'active') && (!expires || new Date(expires) > now);
+    return String(item?.code || '').trim() && isCurrentPromo(item, now) &&
+      (allowsRegion(item, 'US') || allowsRegion(item, 'RU'));
   }).map((item, index) => ({
     id: `feed-${sourceName.toLowerCase().replace(/[^a-zа-я0-9]+/gi, '-')}-${item.id || index}`,
     merchant: item.merchant || item.service || item.campaign?.name || 'Сервис',
     title: item.title || item.name || 'Промокод',
-    code: item.code,
+    code: String(item.code).trim(),
+    regions: promoRegions(item),
     category: item.category || 'Другое',
     audience: item.audience || 'Все пользователи',
     discount: item.discount || 'Выгода по условиям акции',
     terms: item.terms || item.description || 'Проверьте условия на сайте сервиса',
-    validUntil: (item.validUntil || item.date_end || '').slice(0, 10) || null,
+    ...promoDates(item),
     verifiedAt: now.toISOString().slice(0, 10),
     sourceName,
     imageUrl: item.imageUrl || item.image || item.picture || item.photo || item.image_link || null,
@@ -46,54 +47,62 @@ function feedConfigs(raw = '') {
   return configs.filter(item => item?.name && /^https:\/\//.test(item?.url || ''));
 }
 
-async function fetchFeed(config, now) {
-  const token = config.tokenEnv ? process.env[config.tokenEnv] : null;
+async function fetchFeed(config, now, env, fetchImpl) {
+  const token = config.tokenEnv ? env[config.tokenEnv] : null;
   const headers = { accept: 'application/json' };
   if (token) headers.authorization = `Bearer ${token}`;
-  const response = await fetch(config.url, { headers, signal: AbortSignal.timeout(20_000) });
+  const response = await fetchImpl(config.url, { headers, signal: AbortSignal.timeout(20_000) });
   if (!response.ok) throw new Error(`${config.name}: HTTP ${response.status}`);
   return normalizePartnerFeed(await response.json(), config.name, now);
 }
 
 export function mergePromos(groups) {
   const unique = new Map();
+  const coupons = [];
   for (const promo of groups.flat()) {
-    const key = `${promo.merchant}`.toLocaleLowerCase('ru') + '|' + `${promo.code}`.toLocaleUpperCase('ru');
+    if (promo.sourceName === 'Admitad' && promo.id.startsWith('admitad-')) {
+      coupons.push(promo);
+      continue;
+    }
+    const key = JSON.stringify([promo.merchant.toLocaleLowerCase('ru'), promo.code.toLocaleUpperCase('ru'), promo.regions]);
     if (!unique.has(key) || new Date(promo.verifiedAt) > new Date(unique.get(key).verifiedAt)) unique.set(key, promo);
   }
-  return [...unique.values()].sort((a, b) => a.merchant.localeCompare(b.merchant, 'ru'));
+  return [...unique.values(), ...mergeCoupons(coupons)].sort((a, b) => a.merchant.localeCompare(b.merchant, 'ru'));
 }
 
-export async function syncAllPromos({ now = new Date(), logger = console } = {}) {
-  try { loadEnv(await readFile(new URL('.env', ROOT), 'utf8')); } catch {}
+export async function syncAllPromos({
+  now = new Date(), logger = console, env = process.env, fetchImpl = fetch,
+  dataDir = fileURLToPath(new URL('data/', ROOT))
+} = {}) {
+  if (env === process.env) {
+    try { loadEnv(await readFile(new URL('.env', ROOT), 'utf8')); } catch {}
+  }
+  const target = resolve(dataDir, 'promos.live.json');
+  const temp = resolve(dataDir, 'promos.live.tmp.json');
   const jobs = [];
+  const errors = [];
   try {
-    const approved = JSON.parse(await readFile(new URL('data/promos.approved.json', ROOT), 'utf8'));
+    const approved = JSON.parse(await readFile(resolve(dataDir, 'promos.approved.json'), 'utf8'));
     jobs.push({ name: 'Проверенные предложения', run: async () => normalizePartnerFeed(approved, 'Admitad Tracking Promo', now) });
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
-  const admitadConfigured = process.env.ADMITAD_ACCESS_TOKEN || (process.env.ADMITAD_CLIENT_ID && process.env.ADMITAD_CLIENT_SECRET);
-  if (admitadConfigured && process.env.ADMITAD_WEBSITE_ID) {
-    jobs.push({ name: 'Admitad', run: () => fetchAdmitadCoupons({
-      token: process.env.ADMITAD_ACCESS_TOKEN,
-      clientId: process.env.ADMITAD_CLIENT_ID,
-      clientSecret: process.env.ADMITAD_CLIENT_SECRET,
-      website: process.env.ADMITAD_WEBSITE_ID,
-      region: process.env.ADMITAD_REGION || 'US',
-      now
+  const admitadConfigured = env.ADMITAD_ACCESS_TOKEN || (env.ADMITAD_CLIENT_ID && env.ADMITAD_CLIENT_SECRET);
+  if (admitadConfigured && env.ADMITAD_WEBSITE_ID) {
+    jobs.push({ name: 'Admitad', run: () => refreshAdmitad({
+      env, now, fetchImpl, target, onError: message => errors.push(message)
     }) });
   }
-  for (const config of feedConfigs(process.env.PARTNER_FEEDS_JSON)) jobs.push({ name: config.name, run: () => fetchFeed(config, now) });
+  for (const config of feedConfigs(env.PARTNER_FEEDS_JSON)) jobs.push({ name: config.name, run: () => fetchFeed(config, now, env, fetchImpl) });
   if (!jobs.length) return { skipped: true, count: 0, sources: [], errors: [] };
 
-  const settled = await Promise.allSettled(jobs.map(job => job.run()));
+  const settled = await Promise.allSettled(jobs.map(async job => job.run()));
   const groups = settled.filter(item => item.status === 'fulfilled').map(item => item.value);
-  const errors = settled.flatMap((item, index) => item.status === 'rejected' ? [`${jobs[index].name}: ${item.reason.message}`] : []);
+  settled.forEach((item, index) => {
+    if (item.status === 'rejected') errors.push(`${jobs[index].name}: ${item.reason.message}`);
+  });
+  if (!groups.length) throw new Error(`Не удалось обновить каталог: ${errors.join('; ')}`);
   const promos = mergePromos(groups);
-  if (!promos.length) throw new Error(`Источники не вернули активных промокодов${errors.length ? ': ' + errors.join('; ') : ''}`);
-  const target = new URL('data/promos.live.json', ROOT);
-  const temp = new URL('data/promos.live.tmp.json', ROOT);
   await writeFile(temp, JSON.stringify(promos, null, 2), 'utf8');
   await rename(temp, target);
   logger.log(`Каталог обновлён: ${promos.length} кодов из ${groups.length} источников.`);

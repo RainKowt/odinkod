@@ -2,7 +2,7 @@ import { readFile, rename, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { fetchAdmitadToken } from './admitad-sync.mjs';
-import { unsuitableProduct, retailCategory, safeProduct } from './product-quality.mjs';
+import { unsuitableProduct, retailCategory, safeProduct, retailReady } from './product-quality.mjs';
 
 const ROOT = new URL('.', import.meta.url);
 const MAX_FEED_BYTES = 8_000_000;
@@ -26,7 +26,7 @@ export function parseProducts(xml, merchant='Store', limit=120) {
   for(const block of blocks){
     const availability=(field(block,['availability','available'])||attr(block,'available')).toLowerCase().trim();
     if(/out[ _]of[ _]stock|sold out|unavailable|discontinued|^(?:false|no|0)$|pre.?order|backorder/.test(availability))continue;
-    const minimum=money(field(block,['minimum_order_quantity','min_order_quantity','min_quantity','minimum_order','min_order','moq']));
+    const minimum=money(field(block,['minimum_order_quantity','min_order_quantity','min_quantity','minimum_order','min_order','moq','min-quantity']) || attr(block,'min_order_quantity') || attr(block,'moq'));
     if(minimum>1)continue;
     const id=attr(block,'id')||field(block,['id','offer_id']); const title=field(block,['name','title','model']); const imageUrl=https(field(block,['picture','image_link','image','photo'])); const affiliateUrl=https(field(block,['url','link'])); const regularPrice=money(field(block,['price'])); const salePrice=money(field(block,['sale_price'])); const price=salePrice||regularPrice; const oldPrice=salePrice&&regularPrice>salePrice?regularPrice:money(field(block,['oldprice','old_price']));
     const terms=field(block,['description','sales_notes']).replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim();if(!id||!title||!imageUrl||!affiliateUrl||!price||seen.has(id)||unsuitableProduct(title+' '+terms))continue; seen.add(id);
@@ -34,6 +34,7 @@ export function parseProducts(xml, merchant='Store', limit=120) {
     const inStock=/^(?:in[ _]?stock|available|true|yes|1)$/.test(availability)?true:null;
     const currency=(field(block,['currencyId','currency'])||(field(block,['sale_price','price']).match(/\b[A-Z]{3}\b/)||[])[0]||'USD').toUpperCase();
     const item={id:`product-${encodeURIComponent(inferredMerchant(merchant,affiliateUrl))}-${id}`,merchant:inferredMerchant(merchant,affiliateUrl),title,category:retailCategory(field(block,['product_type','categoryId']),title),imageUrl,affiliateUrl,price,oldPrice:oldPrice>price?oldPrice:null,currency,discount:discount?`${discount}% off`:null,terms:terms.slice(0,1500),availability:availability||null,inStock,sourceName:'Admitad product feed'};
+    if(minimum>0)item.minOrder=minimum;
     if(safeProduct(item))products.push(item);
     if(products.length>=limit)break;
   }
@@ -70,7 +71,7 @@ export async function syncProducts(){
   if(!Array.isArray(namedFeeds)||namedFeeds.some(feed=>!feed.merchant||!https(feed.url)))throw new Error('PRODUCT_FEEDS_JSON must contain merchant and HTTPS feed URL pairs');
   const groups=[];
   let hasSnapshot=false;try{hasSnapshot=JSON.parse(await readFile(new URL('data/products.live.json',ROOT),'utf8')).length>0}catch{}
-  const merge=()=>mergeProductGroups(groups);
+  const merge=()=>mergeProductGroups(groups.map(group=>group.filter(retailReady)));
   for(const feed of namedFeeds){try{const items=parseProducts(await limitedText(feed.url),feed.merchant,800);groups.push(items);console.log(`Product feed ${feed.merchant}: ${items.length} usable products`)}catch(error){console.warn(`Product feed ${feed.merchant}: ${error.message}`)}}
   if(merge().length&&!hasSnapshot){await saveProducts(merge());hasSnapshot=true}
   if(manualFeeds.length){

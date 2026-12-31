@@ -18,5 +18,7 @@ services:
         value: true
       - key: PROMO_SYNC_MINUTES
         value: 60
+      - key: ADMITAD_REGIONS
+        value: US,RU
       - key: SESSION_SECRET
         generateValue: true

@@ -6,13 +6,14 @@ import { createServer } from 'node:http';
 import { dirname, extname, resolve, sep } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { safeProduct, retailCategory } from './product-quality.mjs';
+import { retailReady, retailCategory } from './product-quality.mjs';
+import { isCurrentPromo, promoRegions, allowsRegion } from './admitad-sync.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const PUBLIC = resolve(ROOT, 'public');
-const STATE_FILE = resolve(ROOT, 'data/state.json');
-const LIVE_PROMOS = resolve(ROOT, 'data/promos.live.json');
-const LIVE_PRODUCTS = resolve(ROOT, 'data/products.live.json');
+const STATE_FILE = resolve(ROOT, process.env.ONECODE_STATE_FILE || 'data/state.json');
+const LIVE_PROMOS = resolve(ROOT, process.env.ONECODE_CATALOG_DIR || 'data','promos.live.json');
+const LIVE_PRODUCTS = resolve(ROOT, process.env.ONECODE_CATALOG_DIR || 'data','products.live.json');
 const APPROVED_PROMOS = resolve(ROOT, 'data/promos.approved.json');
 const DEMO_PROMOS = resolve(ROOT, 'data/promos.demo.json');
 const SESSION_SECONDS = 180;
@@ -61,7 +62,7 @@ export async function loadState() {
 
 export async function mutateState(mutator) {
   let result;
-  writeQueue = writeQueue.then(async () => {
+  writeQueue = writeQueue.catch(() => {}).then(async () => {
     const state = await loadState();
     result = await mutator(state);
     await mkdir(dirname(STATE_FILE), { recursive: true });
@@ -80,12 +81,9 @@ async function loadPromos() {
     try { await stat(source); } catch { source = DEMO_PROMOS; }
   }
   const promos = JSON.parse(await readFile(source, 'utf8'));
-  const today = new Date().toISOString().slice(0, 10);
-  return promos.filter(item => {
-    const availableByDate=!item.validUntil || item.validUntil >= today;
-    const excludesUS=/not available[^\r\n]*\bUS\b/i.test(String(item.terms||''));
-    return availableByDate&&!excludesUS;
-  });
+  const now = new Date();
+  return promos.filter(item => String(item.code || '').trim() && isCurrentPromo(item, now)
+    && ['US','RU'].some(region => allowsRegion(item, region)));
 }
 
 function sign(id, secret) { return createHmac('sha256', secret).update(id).digest('base64url'); }
@@ -112,18 +110,28 @@ async function body(request, limit = 20_000) {
   return JSON.parse(text || '{}');
 }
 
-async function loadProducts() {
+let productCache;
+async function productCatalog() {
   try {
+    const info = await stat(LIVE_PRODUCTS);
+    const etag = 'W/"retail-2-' + info.size + '-' + info.mtimeMs + '"';
+    if (productCache?.etag === etag) return productCache;
     const products=JSON.parse(await readFile(LIVE_PRODUCTS, 'utf8'));
-    return products.filter(safeProduct).map(item=>{
+    const rows = products.filter(retailReady).map(item=>{
       const link=String(item.affiliateUrl||'').toLowerCase();
       const merchant=link.includes('alibaba.com')?'Alibaba':link.includes('aliexpress.com')?'AliExpress':item.merchant;
       const price=Number(item.price),oldPrice=Number(item.oldPrice)>price?Number(item.oldPrice):null;
       return {...item,merchant,price,oldPrice,discount:oldPrice?`${Math.round((1-price/oldPrice)*100)}% off`:null,category:retailCategory('',item.title),inStock:item.inStock??null};
     });
+    const payload = JSON.stringify({ products: rows.map(({affiliateUrl,...item})=>item) });
+    productCache = { rows, etag, payload };
+    return productCache;
+  } catch (error) {
+    if (error.code === 'ENOENT') return {rows:[], payload:'{"products":[]}', etag:'W/"empty"'};
+    throw error;
   }
-  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
 }
+async function loadProducts(){return (await productCatalog()).rows}
 
 async function rawBody(request, limit = 20_000) {
   let text = '';
@@ -165,7 +173,39 @@ async function lavaRequest(config, path, payload) {
 }
 
 export function activeSubscription(visitor, now = new Date()) { return visitor.subscription?.status === 'active' && new Date(visitor.subscription.expiresAt) > now; }
-function publicPromo(promo) { const { code, ...safe } = promo; return safe; }
+function storeUrl(promo) {
+  for (const candidate of [promo.affiliateUrl, promo.sourceUrl]) {
+    try {
+      const url = new URL(candidate);
+      if (url.protocol === 'https:' && !url.username && !url.password) return url.href;
+    } catch {}
+  }
+  return null;
+}
+
+export function publicPromo(promo) {
+  const {id,merchant,category,audience,validUntil,verifiedAt,sourceName,demo} = promo;
+  const code = String(promo.code || '').trim();
+  const mask = value => {
+    const text = String(value || '');
+    if (!code) return text;
+    const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return text.replace(new RegExp('(?<![\\p{L}\\p{N}])'+escaped+'(?![\\p{L}\\p{N}])','giu'), '••••');
+  };
+  return {id,merchant,category,audience,validUntil,verifiedAt,sourceName,demo,regions:promoRegions(promo),
+    title:mask(promo.title),terms:mask(promo.terms),discount:mask(promo.discount)};
+}
+
+function publicSession(visitor) {
+  const sub = visitor.subscription;
+  return {
+    serverNow: new Date().toISOString(), startedAt: visitor.startedAt,
+    expiresAt: new Date(Date.parse(visitor.startedAt) + SESSION_SECONDS * 1000).toISOString(),
+    freeClaimed: visitor.freeClaimed, freePromoId: visitor.freePromoId, freeProductId: visitor.freeProductId,
+    subscribed: activeSubscription(visitor),
+    subscription: sub ? { expiresAt: sub.expiresAt, autoRenew: sub.autoRenew } : null,
+  };
+}
 
 async function ensureVisitor(request, response, config) {
   let id = visitorId(request, config.sessionSecret);
@@ -294,7 +334,7 @@ async function recordLavaEvent(config, event) {
       delete visitor.pendingPaymentId; return true;
     }
     if (event.eventType === 'payment.failed' || event.eventType === 'subscription.recurring.payment.failed') {
-      if (payment) { payment.status = 'failed'; payment.reason = event.errorMessage; }
+      if (payment && payment.status !== 'succeeded') { payment.status = 'failed'; payment.reason = event.errorMessage; }
       return true;
     }
     if (event.eventType === 'subscription.cancelled') {
@@ -371,12 +411,12 @@ async function recordCanceledPayment(config, paymentId) {
 async function serveStatic(request, response) {
   const url = new URL(request.url, 'http://localhost');
   const name = url.pathname === '/' ? 'index.html' : url.pathname.replace(/^\/+/, '');
-  const allowed=['index.html','admin.html','catalog.js','legal.html','robots.txt','sitemap.xml','favicon.svg','social-card.png'];
+  const allowed=['index.html','admin.html','catalog.js','locale.js','shop.css','legal.html','robots.txt','sitemap.xml','favicon.svg','social-card.png'];
   if (!allowed.includes(name)) return response.writeHead(404).end('Not found');
   const path = resolve(PUBLIC, name);
   if (!path.startsWith(PUBLIC + sep)) return response.writeHead(404).end('Not found');
   const info = await stat(path);
-  const types={'.js':'text/javascript; charset=utf-8','.html':'text/html; charset=utf-8','.txt':'text/plain; charset=utf-8','.xml':'application/xml; charset=utf-8','.svg':'image/svg+xml','.png':'image/png'};
+  const types={'.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.html':'text/html; charset=utf-8','.txt':'text/plain; charset=utf-8','.xml':'application/xml; charset=utf-8','.svg':'image/svg+xml','.png':'image/png'};
   response.writeHead(200, { 'content-type': types[extname(path)]||'application/octet-stream', 'content-length': info.size, 'x-content-type-options': 'nosniff' });
   createReadStream(path).pipe(response);
 }
@@ -386,7 +426,7 @@ export async function createApp({ port, host = '127.0.0.1', config: provided } =
   const server = createServer(async (request, response) => {
     try {
       const url = new URL(request.url, 'http://localhost');
-      if (request.method === 'GET' && url.pathname === '/health') return json(response, 200, { ok: true, product: 'OneCode', market: 'US', paymentMode: config.paymentMode });
+      if (request.method === 'GET' && url.pathname === '/health') return json(response, 200, { ok: true, product: 'OneCode', market: 'US', languages: ['en','ru'], paymentMode: config.paymentMode });
       if (request.method === 'GET' && url.pathname === '/api/admin/analytics') {
         if (!adminAuthorized(request, config)) return json(response, 401, { error: 'Owner access required.' });
         return json(response, 200, analyticsSnapshot(await loadState(), url.searchParams.get('days')));
@@ -401,7 +441,7 @@ export async function createApp({ port, host = '127.0.0.1', config: provided } =
       if (request.method === 'GET' && url.pathname === '/api/catalog') {
         const { visitor, cookie } = await ensureVisitor(request, response, config);
         const promos = await loadPromos();
-        return json(response, 200, { promos: promos.map(publicPromo), session: { startedAt: visitor.startedAt, expiresAt: new Date(new Date(visitor.startedAt).getTime() + SESSION_SECONDS * 1000).toISOString(), freeClaimed: visitor.freeClaimed, subscribed: activeSubscription(visitor), subscription: visitor.subscription || null }, priceUsd: config.priceUsd, currency: 'USD', paymentMode: config.paymentMode, demoData: promos.some(p => p.demo) }, cookie ? { 'set-cookie': cookie } : {});
+        return json(response, 200, { promos: promos.map(publicPromo), session: publicSession(visitor), priceUsd: config.priceUsd, currency: 'USD', paymentMode: config.paymentMode, demoData: promos.some(p => p.demo) }, cookie ? { 'set-cookie': cookie } : {});
       }
       if (request.method === 'POST' && url.pathname === '/api/reveal') {
         const id = visitorId(request, config.sessionSecret);
@@ -411,10 +451,12 @@ export async function createApp({ port, host = '127.0.0.1', config: provided } =
         const result = await mutateState(state => {
           const visitor = state.visitors[id]; if (!visitor) return { status: 401, body: { error: 'Refresh the page and try again.' } };
           const subscribed = activeSubscription(visitor); const expired = Date.now() > new Date(visitor.startedAt).getTime() + SESSION_SECONDS * 1000;
+          const revealed = { ...publicPromo(promo), code: promo.code, terms: promo.terms, url: storeUrl(promo) };
+          if (!subscribed && visitor.freeClaimed && visitor.freePromoId === promo.id) return { status: 200, body: { promo: revealed, subscribed } };
           if (!subscribed && (visitor.freeClaimed || expired)) return { status: 402, body: { error: expired ? 'The free session has ended.' : 'Your free promo code has already been selected.', subscribe: true } };
           if (!subscribed) { visitor.freeClaimed = true; visitor.freePromoId = promo.id; visitor.freeClaimedAt = new Date().toISOString(); }
           state.events ||= []; state.events.push({ type:'promo_reveal', visitorId:id, at:new Date().toISOString(), merchant:promo.merchant, label:promo.title });
-          return { status: 200, body: { promo: { ...publicPromo(promo), code: promo.code }, subscribed } };
+          return { status: 200, body: { promo: revealed, subscribed } };
         });
         return json(response, result.status, result.body);
       }
@@ -452,7 +494,11 @@ export async function createApp({ port, host = '127.0.0.1', config: provided } =
       if (request.method === 'POST' && url.pathname === '/api/payment/verify') {
         const id = visitorId(request, config.sessionSecret); if (!id) return json(response, 401, { error: 'Refresh the page and try again.' });
         const state = await loadState(); const paymentId = state.visitors[id]?.pendingPaymentId;
-        if (config.paymentMode === 'cloudpayments') return json(response, 200, { activated: activeSubscription(state.visitors[id] || {}), pending: Boolean(paymentId) });
+        if (['cloudpayments','lava'].includes(config.paymentMode)) {
+          const activated = activeSubscription(state.visitors[id] || {});
+          const status = paymentId && state.payments[paymentId]?.status;
+          return json(response, 200, { activated, pending: !activated && status === 'pending', failed: status === 'failed' });
+        }
         if (!paymentId) return json(response, 200, { activated: activeSubscription(state.visitors[id] || {}) });
         const activated = await verifyAndActivate(config, paymentId);
         return json(response, 200, { activated, pending: !activated });
@@ -465,7 +511,12 @@ export async function createApp({ port, host = '127.0.0.1', config: provided } =
         await mutateState(state => { const saved = state.visitors[id]?.subscription; if (saved) { saved.autoRenew = false; saved.canceledAt = new Date().toISOString(); } });
         return json(response, 200, { canceled: true, message: 'Auto-renewal is off. Access remains available through the paid period.' });
       }
-      if (request.method === 'GET' && url.pathname === '/api/products') return json(response, 200, { products: (await loadProducts()).map(({ affiliateUrl, ...item }) => item) });
+      if (request.method === 'GET' && url.pathname === '/api/products') {
+        const {etag,payload}=await productCatalog();
+        const headers = {etag, 'cache-control':'private, no-cache', 'content-type':'application/json; charset=utf-8'};
+        if(request.headers['if-none-match']===etag)return response.writeHead(304,headers).end();
+        return response.writeHead(200,headers).end(payload);
+      }
       if (request.method === 'POST' && url.pathname.startsWith('/api/webhooks/cloudpayments/')) {
         const text = await rawBody(request);
         if (!validCloudSignature(text, request, config.cloudApiSecret)) return json(response, 401, { code: 13 });
@@ -543,7 +594,11 @@ async function selfTest() {
     const reveal = await fetch(base + '/api/reveal', { method:'POST', headers:{'content-type':'application/json',cookie}, body:JSON.stringify({promoId:catalog.promos[0].id}) });
     if (!reveal.ok || !(await reveal.json()).promo.code) throw new Error('free reveal failed');
     const second = await fetch(base + '/api/reveal', { method:'POST', headers:{'content-type':'application/json',cookie}, body:JSON.stringify({promoId:catalog.promos[0].id}) });
-    if (second.status !== 402) throw new Error('free limit failed');
+    if (!second.ok || !(await second.json()).promo.code) throw new Error('promo retry failed');
+    if (catalog.promos.length > 1) {
+      const blocked = await fetch(base + '/api/reveal', { method:'POST', headers:{'content-type':'application/json',cookie}, body:JSON.stringify({promoId:catalog.promos[1].id}) });
+      if (blocked.status !== 402) throw new Error('free limit failed');
+    }
     const subscribe = await fetch(base + '/api/checkout', { method:'POST', headers:{'content-type':'application/json',cookie}, body:JSON.stringify({email:'test@example.com',consent:true}) });
     if (!(await subscribe.json()).activated) throw new Error('demo subscription failed');
     const unlimited = await fetch(base + '/api/reveal', { method:'POST', headers:{'content-type':'application/json',cookie}, body:JSON.stringify({promoId:catalog.promos[0].id}) });
